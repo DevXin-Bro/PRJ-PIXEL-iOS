@@ -1,0 +1,203 @@
+name: Build Unsigned iOS IPA (Unity Xcode)
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode_dir:
+        description: "Thư mục chứa project Xcode (dùng '.' nếu để ngay thư mục gốc repo)"
+        required: true
+        default: "."
+        type: string
+      scheme:
+        description: "Xcode Scheme (mặc định của Unity là Unity-iPhone)"
+        required: true
+        default: "Unity-iPhone"
+        type: string
+      configuration:
+        description: "Build Configuration"
+        required: true
+        default: "Release"
+        type: choice
+        options:
+          - Release
+          - Debug
+      ipa_name:
+        description: "Tên file .ipa đầu ra (không cần đuôi .ipa)"
+        required: true
+        default: "UnityApp-unsigned"
+        type: string
+      runner:
+        description: "Máy Mac GitHub (đổi nếu gặp lỗi hết máy macOS arm64)"
+        required: true
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-14
+          - macos-15
+          - macos-latest
+
+permissions:
+  contents: write
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Check Xcode environment & validate project directory
+        env:
+          XCODE_DIR: ${{ inputs.xcode_dir }}
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          if [ ! -d "$XCODE_DIR" ]; then
+            echo "::error::Không tìm thấy thư mục Xcode: '$XCODE_DIR'"
+            exit 1
+          fi
+          ls -la "$XCODE_DIR"
+
+      - name: Fix Unix execute permissions (Unity Windows export)
+        env:
+          XCODE_DIR: ${{ inputs.xcode_dir }}
+        run: |
+          set -euo pipefail
+          # Unity export trên Windows thường làm mất quyền +x của script shell (đặc biệt là MapFileParser.sh)
+          find "$XCODE_DIR" -maxdepth 2 -type f -name "*.sh" -exec chmod +x {} +
+
+      - name: Install CocoaPods dependencies (if Podfile exists)
+        env:
+          XCODE_DIR: ${{ inputs.xcode_dir }}
+        run: |
+          set -euo pipefail
+          if [ -f "$XCODE_DIR/Podfile" ]; then
+            echo "Phát hiện Podfile -> chạy pod install..."
+            cd "$XCODE_DIR"
+            pod install --repo-update
+          else
+            echo "Không có Podfile -> bỏ qua CocoaPods."
+          fi
+
+      - name: Build unsigned .app with xcodebuild
+        env:
+          XCODE_DIR: ${{ inputs.xcode_dir }}
+          SCHEME: ${{ inputs.scheme }}
+          CONFIGURATION: ${{ inputs.configuration }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          DERIVED_DATA="$RUNNER_TEMP/DerivedData"
+          cd "$XCODE_DIR"
+
+          WORKSPACES=( *.xcworkspace )
+          PROJECTS=( *.xcodeproj )
+
+          if [ ${#WORKSPACES[@]} -gt 0 ]; then
+            echo "Building workspace: ${WORKSPACES[0]} (scheme: $SCHEME, config: $CONFIGURATION)"
+            TARGET_ARGS=(-workspace "${WORKSPACES[0]}")
+          elif [ ${#PROJECTS[@]} -gt 0 ]; then
+            echo "Building project: ${PROJECTS[0]} (scheme: $SCHEME, config: $CONFIGURATION)"
+            TARGET_ARGS=(-project "${PROJECTS[0]}")
+          else
+            echo "::error::Không tìm thấy file .xcworkspace hoặc .xcodeproj trong '$XCODE_DIR'"
+            exit 1
+          fi
+
+          xcodebuild \
+            "${TARGET_ARGS[@]}" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIGURATION" \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$DERIVED_DATA" \
+            build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ENABLE_BITCODE=NO
+
+      - name: Package .app into unsigned .ipa
+        env:
+          CONFIGURATION: ${{ inputs.configuration }}
+          IPA_NAME: ${{ inputs.ipa_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          PRODUCTS_DIR="$RUNNER_TEMP/DerivedData/Build/Products/${CONFIGURATION}-iphoneos"
+          APPS=( "$PRODUCTS_DIR"/*.app )
+
+          if [ ${#APPS[@]} -eq 0 ]; then
+            echo "::error::Không tìm thấy file .app trong '$PRODUCTS_DIR'"
+            ls -la "$PRODUCTS_DIR" || true
+            exit 1
+          fi
+
+          APP_PATH="${APPS[0]}"
+          APP_BASENAME="$(basename "$APP_PATH")"
+          SAFE_IPA_NAME="${IPA_NAME%.ipa}"
+
+          echo "Đóng gói: $APP_PATH -> ${SAFE_IPA_NAME}.ipa"
+          WORK_DIR="$RUNNER_TEMP/ipa_work"
+          OUT_DIR="$RUNNER_TEMP/ipa_out"
+          rm -rf "$WORK_DIR" "$OUT_DIR"
+          mkdir -p "$WORK_DIR/Payload" "$OUT_DIR"
+
+          # Dùng ditto để giữ nguyên symlinks & bundle metadata của macOS/iOS (quan trọng với UnityFramework.framework)
+          ditto "$APP_PATH" "$WORK_DIR/Payload/$APP_BASENAME"
+
+          # Xóa _CodeSignature nếu có để đảm bảo IPA sạch trước khi sideload/re-sign
+          find "$WORK_DIR/Payload" -name "_CodeSignature" -type d -exec rm -rf {} +
+
+          cd "$WORK_DIR"
+          zip -r -y "$OUT_DIR/${SAFE_IPA_NAME}.ipa" Payload
+
+          ls -lh "$OUT_DIR/${SAFE_IPA_NAME}.ipa"
+
+      - name: Upload unsigned IPA to GitHub Release
+        id: upload_release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          IPAS=( "$RUNNER_TEMP"/ipa_out/*.ipa )
+          if [ ${#IPAS[@]} -eq 0 ]; then
+            echo "::error::Không tìm thấy file .ipa để upload"
+            exit 1
+          fi
+          TAG="ipa-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" \
+            "${IPAS[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "iOS IPA Build #${GITHUB_RUN_NUMBER}" \
+            --notes "Unsigned iOS IPA built by GitHub Actions (run #${GITHUB_RUN_NUMBER})." \
+            --prerelease
+          echo "Đã tải file .ipa lên GitHub Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+      - name: Upload unsigned IPA artifact
+        id: upload_artifact
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.ipa_name }}
+          path: ${{ runner.temp }}/ipa_out/*.ipa
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Verify IPA upload succeeded
+        if: steps.upload_release.outcome != 'success' && steps.upload_artifact.outcome != 'success'
+        run: |
+          echo "::error::Cả hai bước tải lên (GitHub Release và Artifact) đều thất bại."
+          exit 1
